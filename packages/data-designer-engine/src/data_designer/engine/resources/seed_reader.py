@@ -168,7 +168,11 @@ def create_seed_reader_output_dataframe(
                     dtypes[name] = lazy.pd.ArrowDtype(lazy.pa.from_numpy_dtype(numpy_dtype))
     if not dtypes:
         return lazy.pd.DataFrame(records, columns=output_columns)
-    return create_logical_dataframe(records, [], column_dtypes=dtypes).loc[:, output_columns]
+    # Only manifest-typed integers get Arrow dtypes. Inferring more would hand DuckDB an
+    # Arrow column beside plugin fields it may not convert.
+    return create_logical_dataframe(records, [], column_dtypes=dtypes, infer_nullable_integers=False).loc[
+        :, output_columns
+    ]
 
 
 class DuckDBSeedReaderBatchReader:

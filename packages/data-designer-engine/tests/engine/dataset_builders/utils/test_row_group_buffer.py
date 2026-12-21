@@ -297,3 +297,43 @@ def test_initial_total_num_batches_reflected_in_metadata() -> None:
     written = storage.write_metadata.call_args[0][0]
     assert written["num_completed_batches"] == 3  # 2 initial + 1 new
     assert written["actual_num_records"] == 7  # 5 initial + 2 new
+
+
+@pytest.mark.parametrize("use_batch", [True, False], ids=["batch", "cell"])
+def test_get_dataframe_keeps_nullable_integers_exact(use_batch: bool) -> None:
+    value = 2**53 + 1
+    mgr = RowGroupBufferManager(_mock_artifact_storage())
+    mgr.init_row_group(0, 3)
+    values = [value, None, value + 2]
+    if use_batch:
+        mgr.update_batch(0, "external_id", values)
+    else:
+        for row_index, cell in enumerate(values):
+            mgr.update_cell(0, row_index, "external_id", cell)
+
+    frame = mgr.get_dataframe(0)
+
+    assert frame["external_id"].dtype == lazy.pd.ArrowDtype(lazy.pa.int64())
+    assert frame["external_id"].iloc[0] == value
+    assert frame["external_id"].iloc[2] == value + 2
+    assert frame["external_id"].isna().tolist() == [False, True, False]
+
+
+def test_nullable_integers_stay_exact_across_row_selection_and_replace_dataframe() -> None:
+    value = 2**53 + 1
+    mgr = RowGroupBufferManager(_mock_artifact_storage())
+    mgr.init_row_group(0, 3)
+    mgr.update_batch(0, "external_id", [value, None, value + 2])
+    mgr.drop_row(0, 1)
+
+    selected = mgr.get_dataframe(0, row_indices=[0, 1])
+    assert selected["external_id"].dtype == lazy.pd.ArrowDtype(lazy.pa.int64())
+    assert selected.index.tolist() == [0, 1]
+    assert selected["external_id"].iloc[0] == value
+
+    # Dropping the null row leaves only integers, which pandas keeps exact on its own.
+    remaining = mgr.get_dataframe(0)
+    assert remaining["external_id"].tolist() == [value, value + 2]
+    mgr.replace_dataframe(0, remaining)
+    assert mgr.get_row(0, 0)["external_id"] == value
+    assert mgr.get_row(0, 2)["external_id"] == value + 2

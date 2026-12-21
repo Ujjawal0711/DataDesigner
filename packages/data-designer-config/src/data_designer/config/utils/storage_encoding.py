@@ -79,9 +79,18 @@ def create_logical_dataframe(
     *,
     index: list[int] | None = None,
     column_dtypes: Mapping[str, pd.ArrowDtype | str] | None = None,
+    infer_nullable_integers: bool = True,
 ) -> pd.DataFrame:
-    """Build rows with their declared dtypes and object dtype for logical JSON values."""
+    """Build rows with their declared dtypes and object dtype for logical JSON values.
+
+    With ``infer_nullable_integers``, undeclared columns of int64-sized integers and missing
+    values get a nullable ``int64[pyarrow]`` dtype. pandas would otherwise infer ``float64``
+    and round integers above 2**53.
+    """
     dtypes = {**(column_dtypes or {}), **dict.fromkeys(json_columns, object)}
+    if infer_nullable_integers:
+        int64 = lazy.pd.ArrowDtype(lazy.pa.int64())
+        dtypes = {**dict.fromkeys(_nullable_integer_columns(records, dtypes), int64), **dtypes}
     protected = [name for name in dtypes if any(name in row for row in records)]
     if not protected:
         return lazy.pd.DataFrame(records, index=index)
@@ -91,6 +100,30 @@ def create_logical_dataframe(
     for name in protected:
         frame[name] = lazy.pd.Series([row.get(name) for row in records], index=frame.index, dtype=dtypes[name])
     return frame.loc[:, column_names]
+
+
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
+
+
+def _nullable_integer_columns(records: list[dict[str, Any]], declared: Mapping[str, Any]) -> list[str]:
+    """Find undeclared columns holding only int64-sized integers and at least one missing value."""
+    names = dict.fromkeys(name for row in records for name in row if name not in declared)
+    nullable_integers = []
+    for name in names:
+        has_integer = has_missing = False
+        for row in records:
+            value = row.get(name)
+            if value is None:
+                has_missing = True
+            elif isinstance(value, Integral) and not isinstance(value, bool) and _INT64_MIN <= value <= _INT64_MAX:
+                has_integer = True
+            else:
+                break
+        else:
+            if has_integer and has_missing:
+                nullable_integers.append(name)
+    return nullable_integers
 
 
 def encode_storage_table(dataframe: pd.DataFrame, plan: JsonStoragePlan) -> pa.Table:

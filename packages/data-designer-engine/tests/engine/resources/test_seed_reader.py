@@ -569,6 +569,30 @@ def test_full_read_preserves_nullable_ids_with_mixed_hydrated_fields(tmp_path: P
         assert conn.table(reader.get_dataset_uri()).fetchall() == [(value, {"v": "1"}), (None, {"v": "b"})]
 
 
+def test_full_read_keeps_unmanifested_nullable_integers_out_of_arrow_with_mixed_fields(tmp_path: Path) -> None:
+    reader = PluginStyleDirectorySeedReader()
+    reader.attach(DirectorySeedSource(path=str(tmp_path)), PlaintextResolver())
+    manifest = lazy.pd.DataFrame(
+        {"id": lazy.pd.array([2**53 + 1, None], dtype="Int64"), "payload": ["a", "b"], "count": [0.0, 0.0]}
+    )
+    with (
+        patch.object(reader, "build_manifest", return_value=manifest),
+        patch.object(
+            reader,
+            "hydrate_row",
+            side_effect=lambda *, manifest_row, context: {
+                **manifest_row,
+                "payload": {"v": 1 if manifest_row["payload"] == "a" else "b"},
+                "count": 7 if manifest_row["payload"] == "a" else None,
+            },
+        ),
+        reader.create_duckdb_connection() as conn,
+    ):
+        rows = conn.table(reader.get_dataset_uri()).fetchall()
+
+    assert rows == [(2**53 + 1, {"v": "1"}, 7.0), (None, {"v": "b"}, None)]
+
+
 def test_full_read_allows_hydrating_sparse_manifest_integers_as_strings(tmp_path: Path) -> None:
     reader = PluginStyleDirectorySeedReader()
     reader.attach(DirectorySeedSource(path=str(tmp_path)), PlaintextResolver())

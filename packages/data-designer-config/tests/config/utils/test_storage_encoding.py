@@ -12,6 +12,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -20,6 +21,7 @@ import pytest
 from data_designer.config.errors import InvalidFileFormatError
 from data_designer.config.utils.io_helpers import read_parquet_dataset
 from data_designer.config.utils.storage_encoding import (
+    create_logical_dataframe,
     decode_storage_dataframe,
     decode_storage_table,
     encode_storage_table,
@@ -599,3 +601,137 @@ def test_native_null_normalization_does_not_relax_annotated_json_values() -> Non
     frame = pd.DataFrame({"payload": [{"arguments": {"x": float("nan")}, "native": float("nan")}]})
     with pytest.raises(InvalidFileFormatError, match="column 'payload', row 0"):
         encode_storage_table(frame, JsonStoragePlan(columns={"payload": [["arguments"]]}))
+
+
+_ABSENT = object()
+_INT64_ARROW = pd.ArrowDtype(pa.int64())
+
+
+def _records(values: list[Any], column: str = "x") -> list[dict[str, Any]]:
+    return [{} if value is _ABSENT else {column: value} for value in values]
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [2**53 + 1, None],
+        [None, 2**53 + 1, 2**53 + 3],
+        [1, None, 3],
+        [-(2**53) - 1, None],
+        [-(2**63), 2**63 - 1, None],
+        [2**53 + 1, _ABSENT],
+        [np.int64(2**53 + 1), None],
+    ],
+    ids=["big-then-none", "none-first", "small", "negative-big", "int64-bounds", "absent-key", "numpy-int"],
+)
+def test_nullable_integer_columns_keep_exact_values(values: list[Any]) -> None:
+    frame = create_logical_dataframe(_records(values), [])
+
+    assert frame["x"].dtype == _INT64_ARROW
+    expected = [None if value is None or value is _ABSENT else int(value) for value in values]
+    assert [None if pd.isna(value) else value for value in frame["x"]] == expected
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [1, 2, 3],
+        [None, None],
+        [True, None],
+        [True, False],
+        [1, 1.5, None],
+        [1, float("nan")],
+        [1.0, None],
+        ["a", None],
+        [2**63, None],
+        [-(2**63) - 1, None],
+        [2**64 - 1, None],
+        [1, "a", None],
+        [{"a": 1}, None],
+    ],
+    ids=[
+        "no-nulls",
+        "all-none",
+        "bool",
+        "bool-no-nulls",
+        "int-float",
+        "int-nan",
+        "float",
+        "string",
+        "above-int64",
+        "below-int64",
+        "uint64",
+        "int-string",
+        "dict",
+    ],
+)
+def test_other_columns_keep_pandas_dtype_inference(values: list[Any]) -> None:
+    records = _records(values)
+
+    frame = create_logical_dataframe(records, [])
+
+    pd.testing.assert_frame_equal(frame, pd.DataFrame(records))
+
+
+def test_nullable_integer_columns_preserve_column_order_index_and_siblings() -> None:
+    records = [{"name": "a", "id": 2**53 + 1, "score": 0.5}, {"name": "b", "id": None, "score": 1.5}, {"name": "c"}]
+
+    frame = create_logical_dataframe(records, [], index=[4, 5, 6])
+
+    assert list(frame.columns) == ["name", "id", "score"]
+    assert frame.index.tolist() == [4, 5, 6]
+    assert frame["id"].dtype == _INT64_ARROW
+    assert frame["id"].iloc[0] == 2**53 + 1
+    assert frame["id"].isna().tolist() == [False, True, True]
+    assert frame["score"].dtype == "float64"
+    assert frame["name"].tolist() == ["a", "b", "c"]
+
+
+def test_each_column_is_inferred_independently() -> None:
+    records = [{"a": 2**53 + 1, "b": 1, "c": 1.5}, {"a": None, "b": 2, "c": None}]
+
+    frame = create_logical_dataframe(records, [])
+
+    assert frame.dtypes.to_dict() == {"a": _INT64_ARROW, "b": "int64", "c": "float64"}
+
+
+@pytest.mark.parametrize("declared", [pd.ArrowDtype(pa.int32()), "Int64"], ids=["arrow", "string"])
+def test_declared_dtypes_win_over_integer_inference(declared: pd.ArrowDtype | str) -> None:
+    frame = create_logical_dataframe(_records([7, None]), [], column_dtypes={"x": declared})
+
+    assert frame["x"].dtype == pd.Series([1], dtype=declared).dtype
+    assert frame["x"].iloc[0] == 7
+    assert frame["x"].isna().tolist() == [False, True]
+
+
+def test_json_columns_stay_object_dtype() -> None:
+    records = [{"payload": 2**53 + 1, "other": 2**53 + 3}, {"payload": None, "other": None}]
+
+    frame = create_logical_dataframe(records, ["payload"])
+
+    assert frame["payload"].dtype == object
+    assert frame["payload"].tolist() == [2**53 + 1, None]
+    assert frame["other"].dtype == _INT64_ARROW
+
+
+def test_nullable_integer_columns_survive_parquet_encoding(tmp_path: Path) -> None:
+    frame = create_logical_dataframe(_records([2**53 + 1, None]), [])
+    path = tmp_path / "ids.parquet"
+
+    pq.write_table(encode_storage_table(frame, JsonStoragePlan()), path)
+
+    table = pq.read_table(path)
+    assert table.schema.field("x").type == pa.int64()
+    assert table["x"].to_pylist() == [2**53 + 1, None]
+
+
+def test_empty_records_build_an_empty_frame() -> None:
+    assert create_logical_dataframe([], []).empty
+
+
+def test_integer_inference_can_be_disabled() -> None:
+    records = _records([2**53 + 1, None])
+
+    frame = create_logical_dataframe(records, [], infer_nullable_integers=False)
+
+    pd.testing.assert_frame_equal(frame, pd.DataFrame(records))

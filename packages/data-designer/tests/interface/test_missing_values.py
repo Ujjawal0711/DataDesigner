@@ -256,3 +256,21 @@ def test_renamed_native_field_stays_removed_in_dataframe_seed(designer: DataDesi
 
     assert preview.dataset["seen"].tolist() == ["False"]
     assert preview.dataset["record"].tolist() == [{"new_id": 7, "tag": "ok"}]
+
+
+@custom_column_generator(required_columns=["i"], side_effect_columns=["external_id"])
+def generate_with_nullable_external_id(row: dict[str, Any]) -> dict[str, Any]:
+    return {**row, "result": "ok", "external_id": 2**53 + 1 if row["i"] == 0 else None}
+
+
+def test_nullable_side_effect_integers_stay_exact_in_parquet(designer: DataDesigner) -> None:
+    config = DataDesignerConfigBuilder().with_seed_dataset(
+        DataFrameSeedSource(df=pd.DataFrame({"i": [0, 1]})), sampling_strategy=SamplingStrategy.ORDERED
+    )
+    config.add_column(CustomColumnConfig(name="result", generator_function=generate_with_nullable_external_id))
+
+    results = designer.create(config, num_records=2, dataset_name="nullable_side_effect")
+
+    stored = pq.read_table(results.artifact_storage.final_dataset_path).sort_by("i")
+    assert stored.schema.field("external_id").type == pa.int64()
+    assert stored["external_id"].to_pylist() == [2**53 + 1, None]
